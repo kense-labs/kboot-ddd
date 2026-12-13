@@ -1,15 +1,16 @@
 # kboot-ddd
 
-Part of [**KBoot**](https://github.com/kense-labs/kboot) — the full-stack DDD web framework for the [K programming language](https://github.com/kense-labs/klang) (inspired by Laravel for Rust).
+Zero-dependency Domain-Driven Design (DDD) kernel for [**KBoot**](https://github.com/kense-labs/kboot) — the 100% Pure-K full-stack web and microservices framework for the [K programming language](https://github.com/kense-labs/klang).
 
-## Overview
+## Core Capabilities
 
-- **Module**: `kboot_ddd` (`kboot_ddd.k`)
-- **Description**: Deep Domain-Driven Design (DDD) kernel for K: `@BoundedContext`, `@Aggregate`, `@Entity`, `@ValueObject`, `@CommandHandler`, `@QueryHandler`, `@Policy`, checked `Money`, `AggregateMeta` optimistic locking, `EventCollector`, `UnitOfWork`, and `Specification`.
+- **Module**: `kboot_ddd` (`kboot_ddd.k`) — sits at the root of the KBoot dependency graph with zero internal dependencies.
+- **Strategic & Tactical DDD Decorators**: `@BoundedContext`, `@Aggregate`, `@Entity`, `@ValueObject`, `@DomainEventMeta`, `@EventListener`, `@CommandHandler`, `@QueryHandler`, `@Policy`.
+- **Invariants & Concurrency**: Checked overflow-safe `Money`, `EntityId`, `AggregateMeta` CAS optimistic locking, composable `Specification`, `EventCollector`, and `UnitOfWork` transactional outbox staging.
 
 ## Development & Testing
 
-This repository is mounted as a Git submodule at `packages/kboot-ddd` inside [`kense-labs/kboot`](https://github.com/kense-labs/kboot):
+Mounted as a Git submodule at `packages/kboot-ddd` inside [`kense-labs/kboot`](https://github.com/kense-labs/kboot):
 
 ```bash
 git clone --recursive https://github.com/kense-labs/kboot.git
