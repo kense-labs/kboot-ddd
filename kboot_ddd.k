@@ -705,3 +705,56 @@ fn uow_dispatch_events<Listener>(u: const UnitOfWork&) -> i64 {
     }
     return u.outbox_records.len;
 }
+
+// ---------------------------------------------------------------------------
+// Compile-Time Declarative DDD Event Bus & Architecture Introspection (v0.4.0)
+// Subscribers declare `@kboot_ddd::EventListener("order.created")` (or "*")
+// in `namespace kboot_listeners` with signature:
+//   fn kboot_listeners::on_order(ctx: Ctx&, rec: const DomainEventRecord&, payload_json: const u8[:])
+// ---------------------------------------------------------------------------
+
+fn dispatch_domain_event<Ctx>(ctx: Ctx&, rec: const DomainEventRecord&, payload_json: const u8[:]) -> i64 {
+    var handled: i64 = 0;
+    const for <Name, Handler, Meta> in decorated<EventListener, namespace kboot_listeners> {
+        if Meta.event_name == "*" || Meta.event_name == rec.event_type[..] {
+            Handler(ctx, rec, payload_json);
+            handled += 1;
+        }
+    }
+    return handled;
+}
+
+fn uow_dispatch_listeners<Ctx>(u: const UnitOfWork&, ctx: Ctx&) -> i64 {
+    let committed = match u.state { Committed => true, _ => false };
+    if !committed { return 0; }
+    var total: i64 = 0;
+    for i in u.outbox_records.len {
+        let rec = u.outbox_records[i];
+        let payload = uow_outbox_payload(u, i);
+        total += dispatch_domain_event(ctx, rec, payload);
+    }
+    return total;
+}
+
+fn ddd_manifest_json(out: u8[>..]&) {
+    out.append("{\"aggregates\":[");
+    var ac: i64 = 0;
+    const for <Name, AType, Meta> in decorated<Aggregate, namespace kboot_models> {
+        if ac > 0 { out.push(','); }
+        out.append("{\"type\":"); json::format_string(out, Name);
+        out.append(",\"name\":"); json::format_string(out, Meta.name);
+        out.append(",\"context\":"); json::format_string(out, Meta.context);
+        out.push('}');
+        ac += 1;
+    }
+    out.append("],\"listeners\":[");
+    var lc: i64 = 0;
+    const for <Name, Handler, Meta> in decorated<EventListener, namespace kboot_listeners> {
+        if lc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"event\":"); json::format_string(out, Meta.event_name);
+        out.push('}');
+        lc += 1;
+    }
+    out.append("]}");
+}
