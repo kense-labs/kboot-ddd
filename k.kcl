@@ -1,6 +1,6 @@
 package {
     name = "kboot_ddd"
-    version = "0.2.0"
+    version = "0.3.0"
     license = "MIT"
     description = "Deep Domain-Driven Design (DDD) kernel for KBoot: aggregates, entities, value objects, domain events, outbox, CQRS, specifications, and unit of work."
     edition = "2026"
