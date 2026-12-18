@@ -10,6 +10,7 @@ namespace kboot_ddd;
 
 import std;
 import os;
+import ffi;
 import json;
 
 // ---------------------------------------------------------------------------
@@ -32,7 +33,11 @@ decorator Invariant(rule: const u8[:]) on fn;
 // ---------------------------------------------------------------------------
 
 fn clip(s: const u8[:], cap: i64) -> const u8[:] {
-    return if s.len > cap { s[..cap] } else { s };
+    if cap <= 0 { return s[..0]; }
+    if s.len <= cap { return s; }
+    var end = cap;
+    while end > 0 && (s[end] & 0xC0) == 0x80 { end -= 1; }
+    return s[..end];
 }
 
 fn now_ms() -> i64 {
@@ -75,34 +80,39 @@ fn new_id_str(prefix: const u8[:], out: u8[>..]&) {
     uuid_v4(out);
 }
 
-// Fast CSPRNG-seeded 128-bit hex trace ID generator for hot-path request tracing.
-// Seeds once from OS CSPRNG (`random_bytes`), then advances via splitmix64 without
-// per-request kernel getentropy() syscalls. Security tokens/UUIDs still use `uuid_v4`.
-var fast_rng_s0: u64 = 0;
-var fast_rng_s1: u64 = 0;
-var fast_rng_ready: bool = false;
+// Thread-safe CSPRNG-seeded splitmix64 trace ID generator for hot-path request tracing.
+// Seeds once via atomic CAS from OS CSPRNG (`random_bytes`), then advances via atomic counter
+// without per-request kernel getentropy() syscalls. Security tokens/UUIDs still use `uuid_v4`.
+var g_fast_rng_mem: u8[32] = [0; 32];
+
+fn fast_rng_slot(idx: u64) -> u64 {
+    let base = (ffi::slice_ptr(g_fast_rng_mem[..]) + 7) & 0xFFFFFFFFFFFFFFF8;
+    return base + idx * 8;
+}
 
 fn fast_rng_seed() {
-    var raw: u8[16] = [0; 16];
+    let seed_p = fast_rng_slot(1);
+    if ffi::atomic_load_i64(seed_p) != 0 { return; }
+    var raw: u8[8] = [0; 8];
     let _ = random_bytes(raw[..]);
     var a: u64 = 0;
-    var b: u64 = 0;
     for i in 8 {
         a = (a << 8) | raw[i];
-        b = (b << 8) | raw[8 + i];
     }
-    fast_rng_s0 = a ^ (clock_ns() as! u64) ^ 0x9e3779b97f4a7c15;
-    fast_rng_s1 = b ^ (time_ns() as! u64) ^ 0xbf58476d1ce4e5b9;
-    if fast_rng_s0 == 0 { fast_rng_s0 = 0x243f6a8885a308d3; }
-    if fast_rng_s1 == 0 { fast_rng_s1 = 0x13198a2e03707344; }
-    fast_rng_ready = true;
+    var s = a ^ (clock_ns() as! u64) ^ (time_ns() as! u64) ^ 0x9e3779b97f4a7c15;
+    if s == 0 { s = 0x243f6a8885a308d3; }
+    let _ = ffi::atomic_cas_i64(seed_p, 0, s as! i64);
 }
 
 fn fast_rng_next() -> u64 {
-    if !fast_rng_ready { fast_rng_seed(); }
-    fast_rng_s0 = fast_rng_s0 + 0x9e3779b97f4a7c15;
-    var z = fast_rng_s0 ^ fast_rng_s1;
-    fast_rng_s1 = rotl(fast_rng_s1, 27) ^ fast_rng_s0;
+    let seed_p = fast_rng_slot(1);
+    var seed = ffi::atomic_load_i64(seed_p) as! u64;
+    if seed == 0 {
+        fast_rng_seed();
+        seed = ffi::atomic_load_i64(seed_p) as! u64;
+    }
+    let seq = (ffi::atomic_add_i64(fast_rng_slot(0), 1) as! u64) + 1;
+    var z = (seq * 0x9e3779b97f4a7c15) ^ seed;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
     z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
     return z ^ (z >> 31);
@@ -290,12 +300,20 @@ struct EntityId {
 }
 
 fn entity_id_new(prefix: const u8[:]) -> EntityId {
+    // Cap prefix at 26 bytes so the full 36-byte UUIDv4 entropy is never truncated by u8[..63]
+    let p = clip(prefix, 26);
     var buf: u8[>..] = [];
-    new_id_str(prefix, buf);
+    new_id_str(p, buf);
     return EntityId { raw: clip(buf[..], 63) };
 }
 
+fn has_ctl_byte(s: const u8[:]) -> bool {
+    for c in s { if c <= 31 || c == 127 { return true; } }
+    return false;
+}
+
 fn entity_id_from(raw: const u8[:]) -> EntityId, bool {
+    if has_ctl_byte(raw) { return EntityId { .. }, false; }
     let trimmed = trim(raw);
     if trimmed.len == 0 || trimmed.len > 63 {
         return EntityId { .. }, false;
@@ -322,19 +340,51 @@ fn ascii_lower(c: u8) -> u8 {
 }
 
 fn email_parse(raw: const u8[:]) -> Email, bool {
+    if has_ctl_byte(raw) { return Email { .. }, false; }
     let s = trim(raw);
     if s.len < 3 || s.len > 127 { return Email { .. }, false; }
     let at = find(s, "@");
-    if at <= 0 || at >= s.len - 2 { return Email { .. }, false; }
+    if at <= 0 || at > 64 || at >= s.len - 2 { return Email { .. }, false; }
+    let local = s[..at];
     let domain = s[at + 1..];
-    if find(domain, "@") >= 0 { return Email { .. }, false; }
+    if local[0] == '.' || local[local.len - 1] == '.' || find(local, "..") >= 0 {
+        return Email { .. }, false;
+    }
+    if domain[0] == '.' || domain[domain.len - 1] == '.' ||
+       domain[0] == '-' || domain[domain.len - 1] == '-' ||
+       find(domain, "@") >= 0 || find(domain, "..") >= 0 {
+        return Email { .. }, false;
+    }
     let dot = find(domain, ".");
     if dot <= 0 || dot >= domain.len - 1 { return Email { .. }, false; }
     var norm: u8[>..] = [];
-    for c in s {
-        if c <= 32 || c >= 127 { return Email { .. }, false; }
+    for c in local {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '+' || c == '%';
+        if !ok { return Email { .. }, false; }
         norm.push(ascii_lower(c));
     }
+    norm.push('@');
+    var label_len: i64 = 0;
+    var label_has_alpha = false;
+    for i in domain.len {
+        let c = domain[i];
+        if c == '.' {
+            if label_len == 0 || domain[i - 1] == '-' { return Email { .. }, false; }
+            label_len = 0;
+            label_has_alpha = false;
+            norm.push('.');
+            continue;
+        }
+        let is_alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        let ok = is_alpha || (c >= '0' && c <= '9') || c == '-';
+        if !ok || (label_len == 0 && c == '-') { return Email { .. }, false; }
+        if is_alpha { label_has_alpha = true; }
+        label_len += 1;
+        if label_len > 63 { return Email { .. }, false; }
+        norm.push(ascii_lower(c));
+    }
+    if label_len < 2 || !label_has_alpha { return Email { .. }, false; }
     return Email { value: clip(norm[..], 127) }, true;
 }
 
@@ -344,6 +394,7 @@ struct Slug {
 }
 
 fn slug_parse(raw: const u8[:]) -> Slug, bool {
+    if has_ctl_byte(raw) { return Slug { .. }, false; }
     let s = trim(raw);
     if s.len < 2 || s.len > 63 { return Slug { .. }, false; }
     if s[0] == '-' || s[s.len - 1] == '-' { return Slug { .. }, false; }
@@ -433,10 +484,11 @@ fn aggregate_create(prefix: const u8[:]) -> AggregateMeta {
 }
 
 fn aggregate_reconstitute(id: const u8[:], version: i64, created_at_ms: i64, updated_at_ms: i64, deleted_at_ms: i64) -> AggregateMeta {
+    let v = if version < 0 { 0 } else { version };
     return AggregateMeta {
         id: clip(id, 63),
-        version: version,
-        loaded_version: version,
+        version: v,
+        loaded_version: v,
         created_at_ms: created_at_ms,
         updated_at_ms: updated_at_ms,
         deleted_at_ms: deleted_at_ms,
@@ -444,13 +496,17 @@ fn aggregate_reconstitute(id: const u8[:], version: i64, created_at_ms: i64, upd
 }
 
 fn aggregate_touch(meta: AggregateMeta&) {
-    meta.version += 1;
+    if meta.deleted_at_ms > 0 { return; }
+    if meta.version < I64_MAX_VAL { meta.version += 1; }
     meta.updated_at_ms = now_ms();
 }
 
 fn aggregate_soft_delete(meta: AggregateMeta&) -> DomainError {
     if meta.deleted_at_ms > 0 {
         return err_invariant("already_deleted", "aggregate is already deleted");
+    }
+    if meta.version >= I64_MAX_VAL {
+        return err_invariant("version_overflow", "aggregate version overflow");
     }
     let ts = now_ms();
     meta.deleted_at_ms = ts;
@@ -552,6 +608,13 @@ fn collector_clear(c: EventCollector&) {
     c.payload_arena.clear();
 }
 
+fn is_valid_json_value(src: const u8[:]) -> bool {
+    if src.len == 0 { return false; }
+    var r = json::reader(src);
+    json::skip(r);
+    return json::finish(r);
+}
+
 fn format_domain_event_json(c: const EventCollector&, idx: i64, out: u8[>..]&) {
     let r = c.records[idx];
     let payload = collector_payload(c, idx);
@@ -567,10 +630,16 @@ fn format_domain_event_json(c: const EventCollector&, idx: i64, out: u8[>..]&) {
     json::format_int(out, r.aggregate_version);
     out.append(",\"correlation_id\":");
     json::format_string(out, r.correlation_id[..]);
+    out.append(",\"causation_id\":");
+    json::format_string(out, r.causation_id[..]);
     out.append(",\"occurred_at_ms\":");
     json::format_int(out, r.occurred_at_ms);
     out.append(",\"payload\":");
-    if payload.len > 0 { out.append(payload); } else { out.append("{}"); }
+    if payload.len > 0 && is_valid_json_value(payload) {
+        out.append(payload);
+    } else {
+        out.append("{}");
+    }
     out.push('}');
 }
 
@@ -687,6 +756,8 @@ fn uow_commit(u: UnitOfWork&) -> DomainError {
 }
 
 fn uow_rollback(u: UnitOfWork&) {
+    let committed = match u.state { Committed => true, _ => false };
+    if committed { return; }
     u.outbox_records.clear();
     u.outbox_arena.clear();
     u.dirty_count = 0;
@@ -757,4 +828,93 @@ fn ddd_manifest_json(out: u8[>..]&) {
         lc += 1;
     }
     out.append("]}");
+}
+
+// ---------------------------------------------------------------------------
+// Functional Combinators & Fluent UFCS Chaining API
+// ---------------------------------------------------------------------------
+
+// DomainError railway-oriented combinators (zero-cost monomorphized trailing closures)
+fn is_ok(e: DomainError) -> bool { return !is_err(e); }
+fn http_status(e: DomainError) -> i32 { return error_http_status(e); }
+fn format_json(e: DomainError, out: u8[>..]&) { format_error_json(e, out); }
+
+fn map_message(e: DomainError, msg: const u8[:]) -> DomainError {
+    if !is_err(e) { return e; }
+    var out = e;
+    out.message = clip(msg, 255);
+    return out;
+}
+
+fn and_then<Next>(e: DomainError) -> DomainError {
+    if is_err(e) { return e; }
+    return Next();
+}
+
+fn or_else<Recover>(e: DomainError) -> DomainError {
+    if !is_err(e) { return e; }
+    return Recover(e);
+}
+
+fn tap_err<OnErr>(e: DomainError) -> DomainError {
+    if is_err(e) { OnErr(e); }
+    return e;
+}
+
+fn tap_ok<OnOk>(e: DomainError) -> DomainError {
+    if !is_err(e) { OnOk(); }
+    return e;
+}
+
+// Fluent Specification Pattern combinators
+fn and(a: SpecResult, b: SpecResult) -> SpecResult { return spec_and(a, b); }
+fn or(a: SpecResult, b: SpecResult) -> SpecResult { return spec_or(a, b); }
+fn not(a: SpecResult, reason_if_satisfied: const u8[:]) -> SpecResult { return spec_not(a, reason_if_satisfied); }
+fn to_error(a: SpecResult, field: const u8[:]) -> DomainError {
+    if a.satisfied { return ok_err(); }
+    return err_validation(field, a.reason[..]);
+}
+
+// Fluent Value Object, AggregateMeta, EventCollector & UnitOfWork UFCS methods
+fn eq(a: EntityId, b: EntityId) -> bool { return entity_id_eq(a, b); }
+fn add(a: Money, b: Money) -> Money, DomainError { return money_add(a, b); }
+fn sub(a: Money, b: Money) -> Money, DomainError { return money_sub(a, b); }
+
+fn touch(m: AggregateMeta&) -> AggregateMeta& { aggregate_touch(m); return m; }
+fn soft_delete(m: AggregateMeta&) -> AggregateMeta& { aggregate_soft_delete(m); return m; }
+fn mark_persisted(m: AggregateMeta&) -> AggregateMeta& { aggregate_mark_persisted(m); return m; }
+fn check_optimistic(m: const AggregateMeta&, expected_version: i64) -> DomainError {
+    return aggregate_check_optimistic(m, expected_version);
+}
+fn is_deleted(m: const AggregateMeta&) -> bool { return aggregate_is_deleted(m); }
+
+fn record(c: EventCollector&, event_type: const u8[:], agg_type: const u8[:],
+          meta: const AggregateMeta&, ctx: const CorrelationContext&,
+          payload_json: const u8[:]) -> EventCollector& {
+    let _ = collector_record(c, event_type, agg_type, meta, ctx, payload_json);
+    return c;
+}
+fn payload(c: const EventCollector&, idx: i64) -> const u8[:] { return collector_payload(c, idx); }
+fn clear(c: EventCollector&) -> EventCollector& { collector_clear(c); return c; }
+
+fn begin(u: UnitOfWork&) -> DomainError { return uow_begin(u); }
+fn mark_dirty(u: UnitOfWork&) -> DomainError { return uow_mark_dirty(u); }
+fn stage_events(u: UnitOfWork&, src: EventCollector&) -> DomainError { return uow_stage_events(u, src); }
+fn commit(u: UnitOfWork&) -> DomainError { return uow_commit(u); }
+fn rollback(u: UnitOfWork&) -> UnitOfWork& { uow_rollback(u); return u; }
+fn dispatch_events<Listener>(u: const UnitOfWork&) -> i64 {
+    return uow_dispatch_events(u) { r, p => Listener(r, p); };
+}
+fn dispatch_listeners<Ctx>(u: const UnitOfWork&, ctx: Ctx&) -> i64 { return uow_dispatch_listeners(u, ctx); }
+
+// Functional scoped UnitOfWork runner: auto-begin, auto-commit on OK, auto-rollback on error!
+fn run<Body>(u: UnitOfWork&) -> DomainError {
+    let eb = uow_begin(u);
+    if is_err(eb) { return eb; }
+    let res = Body();
+    if is_err(res) {
+        uow_rollback(u);
+        return res;
+    }
+    return uow_commit(u);
 }

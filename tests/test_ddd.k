@@ -36,6 +36,10 @@ fn test_value_objects() {
     assert(ok_em && em.value[..] == "roy@kense.ai");
     let _, bad_em = kboot_ddd::email_parse("not-an-email");
     assert(!bad_em);
+    let _, bad_em2 = kboot_ddd::email_parse("<script>@evil.com");
+    assert(!bad_em2);
+    let _, bad_em3 = kboot_ddd::email_parse("a@b..c");
+    assert(!bad_em3);
 
     let sl, ok_sl = kboot_ddd::slug_parse("KSpace-Core_1");
     assert(ok_sl && sl.value[..] == "kspace-core_1");
@@ -70,7 +74,35 @@ fn test_aggregate_events_and_uow() {
     var json_out: u8[>..] = [];
     kboot_ddd::format_domain_event_json(events, 0, json_out);
     assert(find(json_out, "\"event_type\":\"invoice.paid\"") >= 0);
+    assert(find(json_out, "\"causation_id\":\"\"") >= 0);
     assert(find(json_out, "\"amount\":9900") >= 0);
+
+    // Malformed payload must not inject top-level JSON keys
+    var bad_events = kboot_ddd::EventCollector { .. };
+    let _ = kboot_ddd::collector_record(bad_events, "evil.ev", "Invoice", inv.meta, ctx, "{},\"admin\":true");
+    var safe_ev: u8[>..] = [];
+    kboot_ddd::format_domain_event_json(bad_events, 0, safe_ev);
+    assert(find(safe_ev, "\"admin\":true") < 0);
+    assert(find(safe_ev, "\"payload\":{}") >= 0);
+    // Reject non-RFC-8259 VT/FF whitespace in JSON payload validation & preserve full UUID entropy on long prefix
+    assert(!kboot_ddd::is_valid_json_value("\x0b{\"a\":1}\x0c"));
+    let long_id1 = kboot_ddd::entity_id_new("very_long_aggregate_prefix_exceeding_30_bytes");
+    let long_id2 = kboot_ddd::entity_id_new("very_long_aggregate_prefix_exceeding_30_bytes");
+    assert(long_id1.raw[..] != long_id2.raw[..]);
+    // Pass-3 regression: RFC 1035 domain label <= 63 bytes in email_parse
+    let _, em64_ok = kboot_ddd::email_parse("a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com");
+    assert(!em64_ok);
+    // Pass-4 regressions: UTF-8 safe clip, negative cap, CTL rejection in ValueObjects, numeric TLD rejection, I64_MAX touch saturation
+    let utf8_clipped = kboot_ddd::clip("a中", 2);
+    assert(utf8_clipped == "a");
+    assert(kboot_ddd::clip("abc", -5).len == 0);
+    let _, ctl_em = kboot_ddd::email_parse("\r\nalice@example.com\n");
+    let _, num_tld = kboot_ddd::email_parse("a@b.12");
+    let _, ctl_sl = kboot_ddd::slug_parse("\nslug-ok");
+    assert(!ctl_em && !num_tld && !ctl_sl);
+    var max_m = kboot_ddd::aggregate_reconstitute("m1", kboot_ddd::I64_MAX_VAL, 1, 1, 0);
+    kboot_ddd::aggregate_touch(max_m);
+    assert(max_m.version == kboot_ddd::I64_MAX_VAL);
 
     var uow = kboot_ddd::UnitOfWork { .. };
     assert(!kboot_ddd::is_err(kboot_ddd::uow_begin(uow)));
@@ -79,6 +111,9 @@ fn test_aggregate_events_and_uow() {
     assert(events.records.len == 0);
     assert(uow.outbox_records.len == 1);
     assert(!kboot_ddd::is_err(kboot_ddd::uow_commit(uow)));
+    // Rollback after commit must be a no-op preserving committed outbox records
+    kboot_ddd::uow_rollback(uow);
+    assert(uow.outbox_records.len == 1);
 
     // Verify compile-time decorator discovery over DDD annotations
     let bc = decorator_metadata<kboot_ddd::BoundedContext, BillingContext>();
@@ -115,11 +150,140 @@ fn test_specifications_and_errors() {
     kboot_ddd::format_error_json(e, out);
     assert(find(out, "\"status\":422") >= 0);
     assert(find(out, "\"field\":\"email\"") >= 0);
+
+    // Wave-1 coverage: fast_trace_id, entity_id_eq, err_not_found, money_sub currency mismatch,
+    // aggregate_soft_delete/is_deleted, spec_or branches, UoW lifecycle guard errors
+    var tid: u8[>..] = [];
+    kboot_ddd::fast_trace_id("trc", tid);
+    assert(tid.len == 20);
+    let trc2 = kboot_ddd::fast_trace_id_trc();
+    assert(trc2.len > 0);
+    assert(kboot_ddd::now_sec() > 0);
+    let id_a = kboot_ddd::entity_id_new("usr");
+    assert(kboot_ddd::entity_id_eq(id_a, id_a));
+    let id_b = kboot_ddd::entity_id_new("usr");
+    assert(!kboot_ddd::entity_id_eq(id_a, id_b));
+
+    let enf = kboot_ddd::err_not_found("not_found", "missing item");
+    assert(kboot_ddd::is_err(enf) && kboot_ddd::error_http_status(enf) == 404);
+    assert(kboot_ddd::error_http_status(kboot_ddd::err_unauthorized("u")) == 401);
+    assert(kboot_ddd::error_http_status(kboot_ddd::err_forbidden("f")) == 403);
+    assert(kboot_ddd::error_http_status(kboot_ddd::err_conflict("c", "cm")) == 409);
+    assert(kboot_ddd::error_http_status(kboot_ddd::err_rate_limited("r")) == 429);
+    assert(kboot_ddd::error_http_status(kboot_ddd::err_infra("i", "im")) == 500);
+
+    let m_usd = kboot_ddd::Money { amount_minor: 500, currency: "USD" };
+    let m_usd2 = kboot_ddd::Money { amount_minor: 120, currency: "USD" };
+    let m_diff, em_ok = kboot_ddd::money_sub(m_usd, m_usd2);
+    assert(!kboot_ddd::is_err(em_ok) && m_diff.amount_minor == 380);
+    let m_eur = kboot_ddd::Money { amount_minor: 100, currency: "EUR" };
+    let _, em_sub = kboot_ddd::money_sub(m_usd, m_eur);
+    assert(kboot_ddd::is_err(em_sub));
+
+    var agg = kboot_ddd::aggregate_create("doc");
+    assert(!kboot_ddd::aggregate_is_deleted(agg));
+    assert(!kboot_ddd::is_err(kboot_ddd::aggregate_soft_delete(agg)));
+    assert(kboot_ddd::aggregate_is_deleted(agg));
+    assert(kboot_ddd::is_err(kboot_ddd::aggregate_soft_delete(agg)));
+    assert(agg.version == 2);
+    kboot_ddd::aggregate_mark_persisted(agg);
+    assert(agg.loaded_version == agg.version);
+
+    var man: u8[>..] = [];
+    kboot_ddd::ddd_manifest_json(man);
+    assert(man.len > 2);
+
+    let sor1 = kboot_ddd::spec_or(kboot_ddd::spec_fail("fa"), kboot_ddd::spec_ok());
+    assert(sor1.satisfied);
+    let sor2 = kboot_ddd::spec_or(kboot_ddd::spec_fail("fa"), kboot_ddd::spec_fail("fb"));
+    assert(!sor2.satisfied);
+
+    var uow = kboot_ddd::UnitOfWork { .. };
+    var col = kboot_ddd::EventCollector { .. };
+    assert(kboot_ddd::is_err(kboot_ddd::uow_mark_dirty(uow)));
+    assert(kboot_ddd::is_err(kboot_ddd::uow_stage_events(uow, col)));
+    assert(kboot_ddd::is_err(kboot_ddd::uow_commit(uow)));
+    assert(!kboot_ddd::is_err(kboot_ddd::uow_begin(uow)));
+    assert(kboot_ddd::is_err(kboot_ddd::uow_begin(uow)));
+    assert(!kboot_ddd::is_err(kboot_ddd::uow_commit(uow)));
+}
+
+fn test_functional_and_fluent() {
+    // 1. Railway-oriented DomainError combinators
+    var ok_taps: i64 = 0;
+    var err_taps: i64 = 0;
+    let recovered = kboot_ddd::ok_err()
+        .tap_ok() { ok_taps += 1; }
+        .and_then() { kboot_ddd::err_validation("email", "bad") }
+        .map_message("invalid email address")
+        .and_then() { kboot_ddd::err_infra("never", "skipped") }
+        .tap_err() { e => err_taps += 1; assert(e.http_status() == 422); }
+        .or_else() { e =>
+            var ej: u8[>..] = [];
+            e.format_json(ej);
+            assert(find(ej, "invalid email address") >= 0);
+            kboot_ddd::ok_err()
+        };
+    assert(recovered.is_ok() && ok_taps == 1 && err_taps == 1);
+    assert(kboot_ddd::ok_err().map_message("ignored").is_ok());
+    assert(kboot_ddd::ok_err().or_else() { e => e }.is_ok());
+
+    // 2. Fluent Specification combinators
+    let s1 = kboot_ddd::spec_ok()
+        .and(kboot_ddd::spec_fail("low_stock").or(kboot_ddd::spec_ok()))
+        .not("must_not_match");
+    assert(s1.to_error("order").is_err());
+    assert(kboot_ddd::spec_ok().to_error("order").is_ok());
+
+    // 3. Fluent Value Objects, AggregateMeta, EventCollector & scoped UnitOfWork.run()
+    let id1 = kboot_ddd::entity_id_new("ord");
+    assert(id1.eq(id1));
+    let m1, _ = kboot_ddd::money_new(100, "USD");
+    let m2, _ = kboot_ddd::money_new(50, "USD");
+    let msum, esum = m1.add(m2);
+    assert(esum.is_ok() && msum.amount_minor == 150);
+    let mdiff, ediff = msum.sub(m2);
+    assert(ediff.is_ok() && mdiff.amount_minor == 100);
+
+    var meta = kboot_ddd::aggregate_create("ord");
+    meta.touch().mark_persisted();
+    assert(meta.check_optimistic(meta.version).is_ok());
+    meta.soft_delete();
+    assert(meta.is_deleted());
+
+    let ctx = kboot_ddd::CorrelationContext { correlation_id: "c1", causation_id: "c0", .. };
+    var col = kboot_ddd::EventCollector { .. };
+    col.record("order.created", "Order", meta, ctx, "{\"ok\":true}");
+    assert(col.payload(0) == "{\"ok\":true}");
+
+    var uow = kboot_ddd::UnitOfWork { .. };
+    let uerr_fail = uow.run() {
+        uow.mark_dirty().and_then() { kboot_ddd::err_conflict("dup", "rollback me") }
+    };
+    assert(uerr_fail.is_err());
+    let uerr_ok = uow.run() {
+        uow.mark_dirty().and_then() { uow.stage_events(col) }
+    };
+    assert(uerr_ok.is_ok());
+    var dispatched: i64 = 0;
+    let nd = uow.dispatch_events() { rec, pay =>
+        let _ = rec; let _ = pay;
+        dispatched += 1;
+    };
+    assert(nd == 1 && dispatched == 1);
+    var dummy_ctx: i64 = 0;
+    assert(uow.dispatch_listeners(dummy_ctx) == 0);
+    assert(uow.begin().is_ok());
+    assert(uow.run() { kboot_ddd::ok_err() }.is_err()); // already active
+    assert(uow.commit().is_ok());
+    let _ = uow.rollback();
+    let _ = col.clear();
 }
 
 fn main() {
     test_value_objects();
     test_aggregate_events_and_uow();
     test_specifications_and_errors();
+    test_functional_and_fluent();
     print("kboot_ddd tests passed");
 }
