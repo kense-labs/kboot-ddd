@@ -280,10 +280,47 @@ fn test_functional_and_fluent() {
     let _ = col.clear();
 }
 
+fn test_kense_project_scope_and_meter() {
+    let sc1 = kboot_ddd::project_scope_new("org-acme", "proj-alpha", "user_1", 3, "req_1", "idem_1");
+    assert(kboot_ddd::project_scope_validate(sc1).is_ok());
+    let sc2 = kboot_ddd::project_scope_new("org-beta", "proj-alpha", "user_1", 3, "req_2", "");
+    assert(!kboot_ddd::project_scope_matches(sc1, sc2));
+    var sk: u8[>..] = [];
+    kboot_ddd::project_scope_key(sc1, sk);
+    assert(sk[..] == "org-acme/proj-alpha");
+
+    // Reject path traversal & SQL injection in org/project IDs
+    let bad_org = kboot_ddd::project_scope_new("../evil", "p", "u", 1, "", "");
+    let bad_proj = kboot_ddd::project_scope_new("org", "p'; DROP TABLE x;--", "u", 1, "", "");
+    let bad_ep = kboot_ddd::project_scope_new("org", "p", "u", -1, "", "");
+    assert(kboot_ddd::project_scope_validate(bad_org).is_err());
+    assert(kboot_ddd::project_scope_validate(bad_proj).is_err());
+    assert(kboot_ddd::project_scope_validate(bad_ep).is_err());
+
+    // Epoch check rejects stale tab / revoked authorization
+    assert(kboot_ddd::tenant_epoch_check(3, 3).is_ok());
+    assert(kboot_ddd::tenant_epoch_check(3, 2).http_status() == 409);
+    assert(kboot_ddd::tenant_epoch_check(-1, 1).http_status() == 403);
+
+    // Usage meter receipt validation & deterministic dedup key
+    let mr = kboot_ddd::MeterReceipt {
+        org_id: "org-acme", project_id: "proj-alpha", actor_id: "user_1",
+        request_id: "req_42", metric: "repo.create", resource_id: "repo_9",
+        generation: 2, units: 1, subject_version: 1, occurred_at_ms: 1000,
+    };
+    assert(kboot_ddd::meter_receipt_validate(mr).is_ok());
+    var dk: u8[>..] = [];
+    kboot_ddd::meter_receipt_dedup_key(mr, dk);
+    assert(dk[..] == "org-acme:proj-alpha:repo.create:req_42:2");
+    let bad_mr = kboot_ddd::MeterReceipt { org_id: "org-acme", project_id: "p", request_id: "r", metric: "m", units: 0, .. };
+    assert(kboot_ddd::meter_receipt_validate(bad_mr).is_err());
+}
+
 fn main() {
     test_value_objects();
     test_aggregate_events_and_uow();
     test_specifications_and_errors();
     test_functional_and_fluent();
+    test_kense_project_scope_and_meter();
     print("kboot_ddd tests passed");
 }

@@ -918,3 +918,128 @@ fn run<Body>(u: UnitOfWork&) -> DomainError {
     }
     return uow_commit(u);
 }
+
+// ---------------------------------------------------------------------------
+// Kense OS First-Class Multi-Tenant Scope, Audit & Usage Meter Primitives
+// ---------------------------------------------------------------------------
+
+struct ProjectScope {
+    org_id: u8[..63] = "",
+    project_id: u8[..63] = "",
+    actor_id: u8[..63] = "",
+    policy_epoch: i64 = 0,
+    request_id: u8[..63] = "",
+    idempotency_key: u8[..127] = "",
+}
+
+fn tenant_id_valid(id: const u8[:]) -> bool {
+    if id.len == 0 || id.len > 63 { return false; }
+    if id == "." || id == ".." { return false; }
+    for i in id.len {
+        let c = id[i];
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if !ok { return false; }
+        if c == '.' && i + 1 < id.len && id[i + 1] == '.' { return false; }
+    }
+    return true;
+}
+
+fn project_scope_new(org_id: const u8[:], project_id: const u8[:], actor_id: const u8[:],
+                     policy_epoch: i64 = 1, request_id: const u8[:] = "",
+                     idempotency_key: const u8[:] = "") -> ProjectScope {
+    return ProjectScope {
+        org_id: clip(org_id, 63),
+        project_id: clip(project_id, 63),
+        actor_id: clip(actor_id, 63),
+        policy_epoch: policy_epoch,
+        request_id: clip(request_id, 63),
+        idempotency_key: clip(idempotency_key, 127),
+    };
+}
+
+fn project_scope_validate(s: const ProjectScope&) -> DomainError {
+    if !tenant_id_valid(s.org_id[..]) {
+        return err_validation("org_id", "invalid organization identifier (1..63 safe ASCII chars)");
+    }
+    if !tenant_id_valid(s.project_id[..]) {
+        return err_validation("project_id", "invalid project identifier (1..63 safe ASCII chars)");
+    }
+    if s.actor_id.len > 0 && !tenant_id_valid(s.actor_id[..]) {
+        return err_validation("actor_id", "invalid actor identifier");
+    }
+    if s.policy_epoch < 0 {
+        return err_validation("policy_epoch", "policy_epoch cannot be negative");
+    }
+    return ok_err();
+}
+
+fn project_scope_matches(a: const ProjectScope&, b: const ProjectScope&) -> bool {
+    return a.org_id[..] == b.org_id[..] && a.project_id[..] == b.project_id[..];
+}
+
+fn project_scope_key(s: const ProjectScope&, out: u8[>..]&) {
+    out.append(s.org_id[..]);
+    out.push('/');
+    out.append(s.project_id[..]);
+}
+
+// Reject stale browser tab / revoked authorization epoch before executing any tenant write.
+fn tenant_epoch_check(current_epoch: i64, client_epoch: i64) -> DomainError {
+    if current_epoch < 0 || client_epoch < 0 {
+        return err_forbidden("invalid authorization policy epoch");
+    }
+    if client_epoch < current_epoch {
+        return err_concurrency("stale policy_epoch: project membership or role changed");
+    }
+    return ok_err();
+}
+
+struct AuditEntry {
+    seq: i64 = 0,
+    org_id: u8[..63] = "",
+    project_id: u8[..63] = "",
+    actor_id: u8[..63] = "",
+    request_id: u8[..63] = "",
+    action: u8[..63] = "",
+    resource_type: u8[..63] = "",
+    resource_id: u8[..127] = "",
+    prev_hash: u8[..64] = "",
+    entry_hash: u8[..64] = "",
+    created_at_ms: i64 = 0,
+}
+
+struct MeterReceipt {
+    org_id: u8[..63] = "",
+    project_id: u8[..63] = "",
+    actor_id: u8[..63] = "",
+    request_id: u8[..63] = "",
+    metric: u8[..63] = "",
+    resource_id: u8[..127] = "",
+    generation: i64 = 1,
+    units: i64 = 1,
+    subject_version: i64 = 1,
+    occurred_at_ms: i64 = 0,
+}
+
+fn meter_receipt_validate(r: const MeterReceipt&) -> DomainError {
+    if !tenant_id_valid(r.org_id[..]) { return err_validation("org_id", "invalid org_id"); }
+    if !tenant_id_valid(r.project_id[..]) { return err_validation("project_id", "invalid project_id"); }
+    if r.request_id.len == 0 { return err_validation("request_id", "request_id is required for idempotent metering"); }
+    if r.metric.len == 0 { return err_validation("metric", "metric name is required"); }
+    if r.units <= 0 { return err_validation("units", "meter units must be positive"); }
+    if r.generation < 0 { return err_validation("generation", "generation cannot be negative"); }
+    return ok_err();
+}
+
+fn meter_receipt_dedup_key(r: const MeterReceipt&, out: u8[>..]&) {
+    out.append(r.org_id[..]);
+    out.push(':');
+    out.append(r.project_id[..]);
+    out.push(':');
+    out.append(r.metric[..]);
+    out.push(':');
+    out.append(r.request_id[..]);
+    out.push(':');
+    format(out, r.generation);
+}
