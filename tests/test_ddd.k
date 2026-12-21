@@ -13,12 +13,31 @@ struct Invoice {
 }
 
 @kboot_ddd::EventListener("invoice.paid")
-fn on_invoice_paid(payload: const u8[:]) -> i64 {
+async fn on_invoice_paid(payload: const u8[:]) -> i64 {
     return payload.len;
 }
 
+@kboot_ddd::Command("PayInvoice")
+struct PayInvoiceCmd { amount: i64 = 0 }
+
+@kboot_ddd::Query("GetInvoice")
+struct GetInvoiceQuery { id: i64 = 0 }
+
+struct CqrsTestCtx { fee: i64 = 5 }
+
 @kboot_ddd::CommandHandler("PayInvoice")
-fn handle_pay_invoice(amount: i64) -> i64 {
+async fn kboot_commands::execute(ctx: const CqrsTestCtx&, cmd: PayInvoiceCmd) -> i64, kboot_ddd::DomainError {
+    if cmd.amount <= 0 { return 0, kboot_ddd::err_validation("amount", "must be positive"); }
+    return cmd.amount + ctx.fee, kboot_ddd::ok_err();
+}
+
+@kboot_ddd::QueryHandler("GetInvoice")
+async fn kboot_queries::ask(ctx: const CqrsTestCtx&, q: GetInvoiceQuery) -> i64, kboot_ddd::DomainError {
+    return q.id * 10 + ctx.fee, kboot_ddd::ok_err();
+}
+
+@kboot_ddd::CommandHandlerSync("PayInvoiceSync")
+fn handle_pay_invoice_sync(amount: i64) -> i64 {
     return amount;
 }
 
@@ -124,18 +143,30 @@ fn test_aggregate_events_and_uow() {
     var dispatched: i64 = 0;
     const for <N, F, M> in decorated<kboot_ddd::EventListener, namespace ::> {
         if M.event_name == "invoice.paid" {
-            dispatched += F(kboot_ddd::uow_outbox_payload(uow, 0));
+            dispatched += F(kboot_ddd::uow_outbox_payload(uow, 0)).join();
         }
     }
     assert(dispatched == 15);
 
     var cmd_res: i64 = 0;
-    const for <N, F, M> in decorated<kboot_ddd::CommandHandler, namespace ::> {
-        if M.command == "PayInvoice" {
+    const for <N, F, M> in decorated<kboot_ddd::CommandHandlerSync, namespace ::> {
+        if M.command == "PayInvoiceSync" {
             cmd_res = F(42);
         }
     }
     assert(cmd_res == 42);
+
+    // Async-First compile-time CQRS Command & Query Bus + manifest
+    let cctx = CqrsTestCtx { fee: 5 };
+    let paid, perr = kboot_ddd::dispatch_command<i64>(cctx, PayInvoiceCmd { amount: 100 }).join();
+    assert(perr.is_ok() && paid == 105);
+    let _, bad_err = kboot_ddd::dispatch_command<i64>(cctx, PayInvoiceCmd { amount: 0 }).join();
+    assert(!bad_err.is_ok() && bad_err.http_status() == 422);
+    let qres, qerr = kboot_ddd::dispatch_query<i64>(cctx, GetInvoiceQuery { id: 3 }).join();
+    assert(qerr.is_ok() && qres == 35);
+    var cman: u8[>..] = [];
+    kboot_ddd::cqrs_manifest_json(cman);
+    assert(find(cman[..], "\"command\":\"PayInvoice\"") >= 0 && find(cman[..], "\"query\":\"GetInvoice\"") >= 0);
 }
 
 fn test_specifications_and_errors() {
@@ -272,7 +303,7 @@ fn test_functional_and_fluent() {
     };
     assert(nd == 1 && dispatched == 1);
     var dummy_ctx: i64 = 0;
-    assert(uow.dispatch_listeners(dummy_ctx) == 0);
+    assert(uow.dispatch_listeners_sync(dummy_ctx) == 0);
     assert(uow.begin().is_ok());
     assert(uow.run() { kboot_ddd::ok_err() }.is_err()); // already active
     assert(uow.commit().is_ok());

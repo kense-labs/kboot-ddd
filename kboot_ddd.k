@@ -22,9 +22,19 @@ decorator Aggregate(name: const u8[:], context: const u8[:]) on struct;
 decorator Entity(name: const u8[:]) on struct;
 decorator ValueObject(name: const u8[:]) on struct;
 decorator DomainEventMeta(name: const u8[:], version: i64) on struct;
-decorator CommandHandler(command: const u8[:]) on fn;
-decorator QueryHandler(query: const u8[:]) on fn;
-decorator EventListener(event_name: const u8[:]) on fn;
+decorator Command(name: const u8[:]) on struct;
+decorator Query(name: const u8[:]) on struct;
+
+// Async-First CQRS & Domain Event Decorators (`on async fn`)
+decorator CommandHandler(command: const u8[:]) on async fn;
+decorator QueryHandler(query: const u8[:]) on async fn;
+decorator EventListener(event_name: const u8[:]) on async fn;
+
+// Explicit synchronous escape hatches (`*Sync`, `on fn`)
+decorator CommandHandlerSync(command: const u8[:]) on fn;
+decorator QueryHandlerSync(query: const u8[:]) on fn;
+decorator EventListenerSync(event_name: const u8[:]) on fn;
+
 decorator Policy(resource: const u8[:], action: const u8[:]) on fn;
 decorator Invariant(rule: const u8[:]) on fn;
 
@@ -778,15 +788,71 @@ fn uow_dispatch_events<Listener>(u: const UnitOfWork&) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Compile-Time Declarative DDD Event Bus & Architecture Introspection (v0.4.0)
-// Subscribers declare `@kboot_ddd::EventListener("order.created")` (or "*")
-// in `namespace kboot_listeners` with signature:
-//   fn kboot_listeners::on_order(ctx: Ctx&, rec: const DomainEventRecord&, payload_json: const u8[:])
+// Compile-Time Async-First CQRS Command/Query Bus & Domain Event Bus
+//
+// Write side (Application Layer — `namespace kboot_commands`):
+//   @Command("CreateOrder") struct CreateOrderCmd { ... }
+//   @CommandHandler("CreateOrder")
+//   async fn kboot_commands::execute(ctx: const AppCtx&, cmd: CreateOrderCmd) -> OrderView, DomainError
+//
+// Read side (Application Layer — `namespace kboot_queries`):
+//   @Query("GetOrder") struct GetOrderQuery { ... }
+//   @QueryHandler("GetOrder")
+//   async fn kboot_queries::ask(ctx: const AppCtx&, q: GetOrderQuery) -> u8[>..], DomainError
+//
+// Domain Event subscribers (`namespace kboot_listeners`):
+//   @EventListener("order.created") // or "*"
+//   async fn kboot_listeners::on_order(ctx: const Ctx&, rec: DomainEventRecord, payload_json: const u8[:])
 // ---------------------------------------------------------------------------
 
-fn dispatch_domain_event<Ctx>(ctx: Ctx&, rec: const DomainEventRecord&, payload_json: const u8[:]) -> i64 {
+// Zero-reflection compile-time CQRS Command Bus (monomorphized direct dispatch to `kboot_commands::execute`).
+async fn dispatch_command<Out, Ctx, Cmd>(ctx: const Ctx&, cmd: Cmd) -> Out, DomainError {
+    return await kboot_commands::execute(ctx, cmd);
+}
+
+// Zero-reflection compile-time CQRS Query Bus (monomorphized direct dispatch to `kboot_queries::ask`).
+async fn dispatch_query<Out, Ctx, Q>(ctx: const Ctx&, q: Q) -> Out, DomainError {
+    return await kboot_queries::ask(ctx, q);
+}
+
+// Synchronous CQRS escape hatches (`*Sync` -> `kboot_commands::execute_sync` / `kboot_queries::ask_sync`).
+fn dispatch_command_sync<Out, Ctx, Cmd>(ctx: Ctx&, cmd: Cmd) -> Out, DomainError {
+    return kboot_commands::execute_sync(ctx, cmd);
+}
+
+fn dispatch_query_sync<Out, Ctx, Q>(ctx: Ctx&, q: Q) -> Out, DomainError {
+    return kboot_queries::ask_sync(ctx, q);
+}
+
+// Async-First Domain Event Bus (`@EventListener` in `namespace kboot_listeners`).
+async fn dispatch_domain_event<Ctx>(ctx: const Ctx&, rec: DomainEventRecord, payload_json: const u8[:]) -> i64 {
     var handled: i64 = 0;
     const for <Name, Handler, Meta> in decorated<EventListener, namespace kboot_listeners> {
+        if Meta.event_name == "*" || Meta.event_name == rec.event_type[..] {
+            await Handler(ctx, rec, payload_json);
+            handled += 1;
+        }
+    }
+    return handled;
+}
+
+async fn uow_dispatch_listeners<Ctx>(u: const UnitOfWork&, ctx: const Ctx&) -> i64 {
+    let committed = match u.state { Committed => true, _ => false };
+    if !committed { return 0; }
+    var total: i64 = 0;
+    for i in u.outbox_records.len {
+        let rec = u.outbox_records[i];
+        var pay: u8[>..] = [];
+        pay.append(uow_outbox_payload(u, i));
+        total += await dispatch_domain_event(ctx, rec, pay[..]);
+    }
+    return total;
+}
+
+// Synchronous Domain Event Bus escape hatch (`@EventListenerSync` in `namespace kboot_listeners`).
+fn dispatch_domain_event_sync<Ctx>(ctx: Ctx&, rec: const DomainEventRecord&, payload_json: const u8[:]) -> i64 {
+    var handled: i64 = 0;
+    const for <Name, Handler, Meta> in decorated<EventListenerSync, namespace kboot_listeners> {
         if Meta.event_name == "*" || Meta.event_name == rec.event_type[..] {
             Handler(ctx, rec, payload_json);
             handled += 1;
@@ -795,16 +861,52 @@ fn dispatch_domain_event<Ctx>(ctx: Ctx&, rec: const DomainEventRecord&, payload_
     return handled;
 }
 
-fn uow_dispatch_listeners<Ctx>(u: const UnitOfWork&, ctx: Ctx&) -> i64 {
+fn uow_dispatch_listeners_sync<Ctx>(u: const UnitOfWork&, ctx: Ctx&) -> i64 {
     let committed = match u.state { Committed => true, _ => false };
     if !committed { return 0; }
     var total: i64 = 0;
     for i in u.outbox_records.len {
         let rec = u.outbox_records[i];
         let payload = uow_outbox_payload(u, i);
-        total += dispatch_domain_event(ctx, rec, payload);
+        total += dispatch_domain_event_sync(ctx, rec, payload);
     }
     return total;
+}
+
+fn cqrs_manifest_json(out: u8[>..]&) {
+    out.append("{\"commands\":[");
+    var cc: i64 = 0;
+    const for <Name, Handler, Meta> in decorated<CommandHandler, namespace kboot_commands> {
+        if cc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"command\":"); json::format_string(out, Meta.command);
+        out.append(",\"mode\":\"async\"}");
+        cc += 1;
+    }
+    const for <Name, Handler, Meta> in decorated<CommandHandlerSync, namespace kboot_commands> {
+        if cc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"command\":"); json::format_string(out, Meta.command);
+        out.append(",\"mode\":\"sync\"}");
+        cc += 1;
+    }
+    out.append("],\"queries\":[");
+    var qc: i64 = 0;
+    const for <Name, Handler, Meta> in decorated<QueryHandler, namespace kboot_queries> {
+        if qc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"query\":"); json::format_string(out, Meta.query);
+        out.append(",\"mode\":\"async\"}");
+        qc += 1;
+    }
+    const for <Name, Handler, Meta> in decorated<QueryHandlerSync, namespace kboot_queries> {
+        if qc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"query\":"); json::format_string(out, Meta.query);
+        out.append(",\"mode\":\"sync\"}");
+        qc += 1;
+    }
+    out.append("]}");
 }
 
 fn ddd_manifest_json(out: u8[>..]&) {
@@ -818,9 +920,48 @@ fn ddd_manifest_json(out: u8[>..]&) {
         out.push('}');
         ac += 1;
     }
+    out.append("],\"commands\":[");
+    var cc: i64 = 0;
+    const for <Name, Handler, Meta> in decorated<CommandHandler, namespace kboot_commands> {
+        if cc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"command\":"); json::format_string(out, Meta.command);
+        out.push('}');
+        cc += 1;
+    }
+    const for <Name, Handler, Meta> in decorated<CommandHandlerSync, namespace kboot_commands> {
+        if cc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"command\":"); json::format_string(out, Meta.command);
+        out.push('}');
+        cc += 1;
+    }
+    out.append("],\"queries\":[");
+    var qc: i64 = 0;
+    const for <Name, Handler, Meta> in decorated<QueryHandler, namespace kboot_queries> {
+        if qc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"query\":"); json::format_string(out, Meta.query);
+        out.push('}');
+        qc += 1;
+    }
+    const for <Name, Handler, Meta> in decorated<QueryHandlerSync, namespace kboot_queries> {
+        if qc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"query\":"); json::format_string(out, Meta.query);
+        out.push('}');
+        qc += 1;
+    }
     out.append("],\"listeners\":[");
     var lc: i64 = 0;
     const for <Name, Handler, Meta> in decorated<EventListener, namespace kboot_listeners> {
+        if lc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"event\":"); json::format_string(out, Meta.event_name);
+        out.push('}');
+        lc += 1;
+    }
+    const for <Name, Handler, Meta> in decorated<EventListenerSync, namespace kboot_listeners> {
         if lc > 0 { out.push(','); }
         out.append("{\"handler\":"); json::format_string(out, Name);
         out.append(",\"event\":"); json::format_string(out, Meta.event_name);
@@ -905,7 +1046,7 @@ fn rollback(u: UnitOfWork&) -> UnitOfWork& { uow_rollback(u); return u; }
 fn dispatch_events<Listener>(u: const UnitOfWork&) -> i64 {
     return uow_dispatch_events(u) { r, p => Listener(r, p); };
 }
-fn dispatch_listeners<Ctx>(u: const UnitOfWork&, ctx: Ctx&) -> i64 { return uow_dispatch_listeners(u, ctx); }
+fn dispatch_listeners_sync<Ctx>(u: const UnitOfWork&, ctx: Ctx&) -> i64 { return uow_dispatch_listeners_sync(u, ctx); }
 
 // Functional scoped UnitOfWork runner: auto-begin, auto-commit on OK, auto-rollback on error!
 fn run<Body>(u: UnitOfWork&) -> DomainError {
