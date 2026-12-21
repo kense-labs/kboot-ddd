@@ -42,9 +42,9 @@ decorator Invariant(rule: const u8[:]) on fn;
 // Bounded Copy & Hex / UUID v4 Utilities
 // ---------------------------------------------------------------------------
 
-fn clip(s: const u8[:], cap: i64) -> const u8[:] {
-    if cap <= 0 { return s[..0]; }
-    if s.len <= cap { return s; }
+checkfree fn clip(s: const u8[:], cap: i64) -> const u8[:] {
+    guard cap > 0 else { return s[..0]; }
+    guard s.len > cap else { return s; }
     var end = cap;
     while end > 0 && (s[end] & 0xC0) == 0x80 { end -= 1; }
     return s[..end];
@@ -271,7 +271,7 @@ fn err_infra(code: const u8[:], msg: const u8[:]) -> DomainError {
     };
 }
 
-fn error_http_status(e: DomainError) -> i32 {
+checkfree fn error_http_status(e: DomainError) -> i32 {
     return match e.kind {
         None => 200,
         Validation => 422,
@@ -1076,14 +1076,14 @@ struct ProjectScope {
     idempotency_key: u8[..127] = "",
 }
 
-fn tenant_id_valid(id: const u8[:]) -> bool {
-    if id.len == 0 || id.len > 63 { return false; }
+checkfree fn tenant_id_valid(id: const u8[:]) -> bool {
+    guard id.len > 0 && id.len <= 63 else { return false; }
     if id == "." || id == ".." { return false; }
-    for i in id.len {
+    for i in 0..id.len {
         let c = id[i];
         let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
-        if !ok { return false; }
+        guard ok else { return false; }
         if c == '.' && i + 1 < id.len && id[i + 1] == '.' { return false; }
     }
     return true;
@@ -1129,7 +1129,7 @@ fn project_scope_key(s: const ProjectScope&, out: u8[>..]&) {
 }
 
 // Reject stale browser tab / revoked authorization epoch before executing any tenant write.
-fn tenant_epoch_check(current_epoch: i64, client_epoch: i64) -> DomainError {
+checkfree fn tenant_epoch_check(current_epoch: i64, client_epoch: i64) -> DomainError {
     if current_epoch < 0 || client_epoch < 0 {
         return err_forbidden("invalid authorization policy epoch");
     }
