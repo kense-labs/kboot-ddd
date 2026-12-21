@@ -841,11 +841,13 @@ async fn dispatch_domain_event<Ctx>(ctx: const Ctx&, rec: DomainEventRecord, pay
 fn uow_dispatch_listeners<Ctx>(u: const UnitOfWork&, ctx: const Ctx&) -> i64 {
     let committed = match u.state { Committed => true, _ => false };
     if !committed { return 0; }
+    let ctx_owner = ctx;
     var total: i64 = 0;
     for i in u.outbox_records.len {
         let rec = u.outbox_records[i];
-        let pay = clip(uow_outbox_payload(u, i), 1023);
-        total += dispatch_domain_event(ctx, rec, pay).join();
+        var pay: u8[..1023] = "";
+        pay = clip(uow_outbox_payload(u, i), 1023);
+        total += dispatch_domain_event(ctx_owner, rec, pay).join();
     }
     return total;
 }

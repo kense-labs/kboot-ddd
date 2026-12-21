@@ -347,11 +347,37 @@ fn test_kense_project_scope_and_meter() {
     assert(kboot_ddd::meter_receipt_validate(bad_mr).is_err());
 }
 
+var g_listener_hits: i64 = 0;
+
+struct ListenerTestCtx {
+    tag: i64 = 1,
+}
+
+@kboot_ddd::EventListener("order.created")
+async fn kboot_listeners::on_order_created_async(ctx: const ListenerTestCtx&, rec: kboot_ddd::DomainEventRecord, payload_json: const u8[:]) {
+    let _ = ctx; let _ = rec;
+    if payload_json.len > 0 { g_listener_hits += 1; }
+}
+
+fn test_uow_async_listeners() {
+    g_listener_hits = 0;
+    let ctx = ListenerTestCtx { tag: 1 };
+    var meta = kboot_ddd::aggregate_create("ord");
+    let corr = kboot_ddd::correlation_new("human", "u1", "ws1");
+    var col = kboot_ddd::EventCollector { .. };
+    let _ = col.record("order.created", "Order", meta, corr, "{\"ok\":true}");
+    var uow = kboot_ddd::UnitOfWork { .. };
+    assert(uow.begin().is_ok() && uow.stage_events(col).is_ok() && uow.commit().is_ok());
+    assert(kboot_ddd::uow_dispatch_listeners(uow, ctx) == 1);
+    assert(g_listener_hits == 1);
+}
+
 fn main() {
     test_value_objects();
     test_aggregate_events_and_uow();
     test_specifications_and_errors();
     test_functional_and_fluent();
     test_kense_project_scope_and_meter();
+    test_uow_async_listeners();
     print("kboot_ddd tests passed");
 }
