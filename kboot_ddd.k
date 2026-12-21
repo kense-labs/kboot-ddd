@@ -825,26 +825,27 @@ fn dispatch_query_sync<Out, Ctx, Q>(ctx: Ctx&, q: Q) -> Out, DomainError {
 }
 
 // Async-First Domain Event Bus (`@EventListener` in `namespace kboot_listeners`).
-async fn dispatch_domain_event<Ctx>(ctx: const Ctx&, rec: DomainEventRecord, payload_json: const u8[:]) -> i64 {
+// Value-carried `rec` + bounded `payload_json` survive any `await` suspension cleanly!
+async fn dispatch_domain_event<Ctx>(ctx: const Ctx&, rec: DomainEventRecord, payload_json: u8[..1023]) -> i64 {
     var handled: i64 = 0;
     const for <Name, Handler, Meta> in decorated<EventListener, namespace kboot_listeners> {
         if Meta.event_name == "*" || Meta.event_name == rec.event_type[..] {
-            await Handler(ctx, rec, payload_json);
+            await Handler(ctx, rec, payload_json[..]);
             handled += 1;
         }
     }
     return handled;
 }
 
-async fn uow_dispatch_listeners<Ctx>(u: const UnitOfWork&, ctx: const Ctx&) -> i64 {
+// Drive all async `@EventListener` handlers for committed UoW events (avoids borrowing `root struct UnitOfWork` across await).
+fn uow_dispatch_listeners<Ctx>(u: const UnitOfWork&, ctx: const Ctx&) -> i64 {
     let committed = match u.state { Committed => true, _ => false };
     if !committed { return 0; }
     var total: i64 = 0;
     for i in u.outbox_records.len {
         let rec = u.outbox_records[i];
-        var pay: u8[>..] = [];
-        pay.append(uow_outbox_payload(u, i));
-        total += await dispatch_domain_event(ctx, rec, pay[..]);
+        let pay = clip(uow_outbox_payload(u, i), 1023);
+        total += dispatch_domain_event(ctx, rec, pay).join();
     }
     return total;
 }
