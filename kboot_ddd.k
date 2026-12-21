@@ -791,17 +791,17 @@ fn uow_dispatch_events<Listener>(u: const UnitOfWork&) -> i64 {
 // Compile-Time Async-First CQRS Command/Query Bus & Domain Event Bus
 //
 // Write side (Application Layer — `namespace kboot_commands`):
-//   @Command("CreateOrder") struct CreateOrderCmd { ... }
-//   @CommandHandler("CreateOrder")
+//   @Command("orders.create") struct CreateOrderCmd { ... }
+//   @CommandHandler("orders.create")
 //   async fn kboot_commands::execute(ctx: const AppCtx&, cmd: CreateOrderCmd) -> OrderView, DomainError
 //
 // Read side (Application Layer — `namespace kboot_queries`):
-//   @Query("GetOrder") struct GetOrderQuery { ... }
-//   @QueryHandler("GetOrder")
+//   @Query("orders.get") struct GetOrderQuery { ... }
+//   @QueryHandler("orders.get")
 //   async fn kboot_queries::ask(ctx: const AppCtx&, q: GetOrderQuery) -> u8[>..], DomainError
 //
 // Domain Event subscribers (`namespace kboot_listeners`):
-//   @EventListener("order.created") // or "*"
+//   @EventListener("orders.created") // or "*"
 //   async fn kboot_listeners::on_order(ctx: const Ctx&, rec: DomainEventRecord, payload_json: const u8[:])
 // ---------------------------------------------------------------------------
 
