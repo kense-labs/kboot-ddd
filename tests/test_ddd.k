@@ -37,8 +37,13 @@ async fn kboot_queries::ask(ctx: const CqrsTestCtx&, q: GetInvoiceQuery) -> i64,
 }
 
 @kboot_ddd::CommandHandlerSync("billing.pay_invoice_sync")
-fn handle_pay_invoice_sync(amount: i64) -> i64 {
-    return amount;
+fn kboot_commands::execute_sync(ctx: const CqrsTestCtx&, cmd: PayInvoiceCmd) -> i64, kboot_ddd::DomainError {
+    return cmd.amount + ctx.fee, kboot_ddd::ok_err();
+}
+
+@kboot_ddd::QueryHandlerSync("billing.get_invoice_sync")
+fn kboot_queries::ask_sync(ctx: const CqrsTestCtx&, q: GetInvoiceQuery) -> i64, kboot_ddd::DomainError {
+    return q.id * 10 + ctx.fee, kboot_ddd::ok_err();
 }
 
 fn test_value_objects() {
@@ -139,6 +144,7 @@ fn test_aggregate_events_and_uow() {
     assert(bc.name == "billing" && bc.version == "1.0.0");
     let agg = decorator_metadata<kboot_ddd::Aggregate, Invoice>();
     assert(agg.name == "Invoice" && agg.context == "billing");
+    let cctx = CqrsTestCtx { fee: 5 };
 
     var dispatched: i64 = 0;
     const for <N, F, M> in decorated<kboot_ddd::EventListener, namespace ::> {
@@ -148,16 +154,12 @@ fn test_aggregate_events_and_uow() {
     }
     assert(dispatched == 15);
 
-    var cmd_res: i64 = 0;
-    const for <N, F, M> in decorated<kboot_ddd::CommandHandlerSync, namespace ::> {
-        if M.command == "billing.pay_invoice_sync" {
-            cmd_res = F(42);
-        }
-    }
-    assert(cmd_res == 42);
+    let sync_paid, sync_err = kboot_ddd::dispatch_command_sync<i64>(cctx, PayInvoiceCmd { amount: 42 });
+    assert(sync_err.is_ok() && sync_paid == 47);
+    let sync_query, sync_query_err = kboot_ddd::dispatch_query_sync<i64>(cctx, GetInvoiceQuery { id: 3 });
+    assert(sync_query_err.is_ok() && sync_query == 35);
 
     // Async-First compile-time CQRS Command & Query Bus + manifest
-    let cctx = CqrsTestCtx { fee: 5 };
     let paid, perr = kboot_ddd::dispatch_command<i64>(cctx, PayInvoiceCmd { amount: 100 }).join();
     assert(perr.is_ok() && paid == 105);
     let _, bad_err = kboot_ddd::dispatch_command<i64>(cctx, PayInvoiceCmd { amount: 0 }).join();
